@@ -527,7 +527,7 @@ reboot(void)
 
 __attribute__((section("bldata")))
 static const char dg_tmpl[] =
-  "bl=id:%2,st:%2,h:%8/%8,hv:%1,ic:%8/%8,ap:%1,rsr:%8,id2:%2,h2:%8,r:04";
+  "bl=id:%2,st:%2,h:%8/%8,hv:%1,ic:%8/%8,ap:%1,rsr:%8,id2:%2,h2:%8,r:05";
 
 __attribute__((section("bltext"),noinline))
 static uint8_t
