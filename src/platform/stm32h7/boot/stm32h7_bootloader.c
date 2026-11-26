@@ -518,6 +518,86 @@ reboot(void)
 }
 
 
+//======================================================================
+// DIAGNOSTIC (temporary, never to be merged): leave the bootloader's view
+// of the SPI flash in the boot cmdline RAM, where cmdline_init() in the app
+// ingests it and logs "cmdline: bl=...". Appended to a cmdline that is
+// already there (the DFU flasher's), else written as a new one.
+//======================================================================
+
+__attribute__((section("bldata")))
+static const char dg_tmpl[] =
+  "bl=id:%2,st:%2,h:%8/%8,hv:%1,ic:%8/%8,ap:%1,rsr:%8,id2:%2,h2:%8,r:01";
+
+__attribute__((section("bltext"),noinline))
+static uint8_t
+spiflash_status(void)
+{
+  spiflash_enable();
+  spi_txrx(5);
+  uint8_t status = spi_txrx(0);
+  spiflash_disable();
+  return status;
+}
+
+__attribute__((section("bltext"),noinline))
+static size_t
+dg_format(char *out, const uint32_t *v)
+{
+  size_t n = 0;
+  for(const char *t = dg_tmpl; *t; t++) {
+    if(*t == '%') {
+      int digits = *++t - '0';
+      uint32_t x = *v++;
+      for(int i = digits - 1; i >= 0; i--) {
+        uint32_t nib = (x >> (i * 4)) & 0xf;
+        out[n++] = nib < 10 ? nib + '0' : nib + 'a' - 10;
+      }
+    } else {
+      out[n++] = *t;
+    }
+  }
+  return n;
+}
+
+__attribute__((section("bltext"),noinline))
+static void
+dg_publish(const char *str, size_t slen)
+{
+  volatile uint8_t *hw = (volatile uint8_t *)0x1000;
+  volatile uint32_t *hw32 = (volatile uint32_t *)0x1000;
+
+  uint32_t blob[(8 + 192 + 4) / 4 + 1];
+  uint8_t *b = (uint8_t *)blob;
+  size_t n = 0;
+
+  if(hw32[0] == 0x6c646d63 && hw32[1] > 0 && hw32[1] <= 192) {
+    const size_t len = hw32[1];
+    const size_t total = 8 + len + 4;
+    for(size_t i = 0; i < total; i++)
+      b[i] = hw[i];
+    if(~bl_crc32(0, b, total) == 0 && len + 1 + slen <= 192) {
+      n = len;
+      b[8 + n++] = ' ';
+    }
+  }
+  for(size_t i = 0; i < slen; i++)
+    b[8 + n + i] = str[i];
+  n += slen;
+
+  blob[0] = 0x6c646d63;
+  blob[1] = n;
+  const uint32_t c = ~bl_crc32(0, b, 8 + n);
+  b[8 + n + 0] = c;
+  b[8 + n + 1] = c >> 8;
+  b[8 + n + 2] = c >> 16;
+  b[8 + n + 3] = c >> 24;
+
+  for(size_t i = 0; i < 8 + n + 4; i++)
+    hw[i] = b[i];
+}
+
+
 __attribute__((section("bldata")))
 static const char welcomestr[] = "\nMIOS STM32H7 SPI Bootloader, flashid:0x";
 
@@ -592,12 +672,18 @@ void __attribute__((section("bltext"),noinline,noreturn)) bl_start(void)
   uint8_t code = spiflash_wakeup();
   console_print_u8(code);
 
+  const uint32_t dg_rsr = reg_rd(RCC_RSR);
+  const uint8_t dg_st = spiflash_status();
+  uint32_t dg_hv = 0, dg_ic = 0, dg_ie = 0, dg_ap = 0;
+
   otahdr_t hdr;
   spiflash_read(&hdr, 0, 16);
+  const uint32_t dg_h0 = hdr.magic, dg_h1 = hdr.size;
   uint32_t crc = ~bl_crc32(0, &hdr, sizeof(hdr));
   if(!crc && hdr.magic == 0x3141544f) {
     // Upgrade header is valid
     console_print_string(valid_header);
+    dg_hv = 1;
 
     uint32_t buffer[BLOCKSIZE / sizeof(uint32_t)];
 
@@ -608,6 +694,8 @@ void __attribute__((section("bltext"),noinline,noreturn)) bl_start(void)
       crc = bl_crc32(crc, buffer, chunk);
     }
     crc = ~crc;
+    dg_ic = crc;
+    dg_ie = hdr.image_crc;
     if(crc == hdr.image_crc) {
       console_print_string(valid_image);
 
@@ -630,12 +718,30 @@ void __attribute__((section("bltext"),noinline,noreturn)) bl_start(void)
       crc = ~bl_crc32(0, (void*)(intptr_t)0x8020000, hdr.size);
       if(crc == hdr.image_crc) {
         console_print_string(successful);
+        dg_ap = 1;
         spiflash_erase0();
       } else {
         reboot();
       }
     }
   }
+
+  // DIAGNOSTIC: when no valid header was found, wait a little, wake the
+  // flash again and read the header once more, to see whether the flash
+  // answers shortly afterwards. Only reported, never acted on.
+  uint32_t dg_id2 = 0, dg_h02 = 0;
+  if(!dg_hv) {
+    for(int i = 0; i < 20; i++)
+      delay();
+    dg_id2 = spiflash_wakeup();
+    otahdr_t hdr2;
+    spiflash_read(&hdr2, 0, 16);
+    dg_h02 = hdr2.magic;
+  }
+  const uint32_t dgv[] = {code,  dg_st, dg_h0, dg_h1,  dg_hv,  dg_ic,
+                          dg_ie, dg_ap, dg_rsr, dg_id2, dg_h02};
+  char dgs[128];
+  dg_publish(dgs, dg_format(dgs, dgv));
 
   console_print('\n');
   console_wait();
